@@ -49,6 +49,11 @@ printf '%s\n' "$claude_marketplaces" > "$TEST_ROOT/claude-marketplaces.json"
 printf '%s\n' "$claude_installed" > "$TEST_ROOT/claude-plugins.json"
 jq 'map(select(.id != "grill@grill"))' "$TEST_ROOT/claude-plugins.json" > "$TEST_ROOT/claude-plugins-without-grill.json"
 jq 'map(if .id == "grill@grill" then .scope = "project" else . end)' "$TEST_ROOT/claude-plugins.json" > "$TEST_ROOT/claude-plugins-project-grill.json"
+# Claude Code の組み込み plugin は installPath を持たない。
+jq '. + [{id:"cc-plugin-verbs@builtin",version:"unknown",scope:"user",enabled:true}]' \
+  "$TEST_ROOT/claude-plugins.json" > "$TEST_ROOT/claude-plugins-with-builtin.json"
+jq 'map(if .id == "grill@grill" then del(.installPath) else . end)' \
+  "$TEST_ROOT/claude-plugins.json" > "$TEST_ROOT/claude-plugins-without-path.json"
 
 codex_marketplaces='{"marketplaces":[]}'
 codex_installed='{"installed":[]}'
@@ -135,6 +140,14 @@ run_claude "$TEST_ROOT/claude-plugins.json" "$TEST_ROOT/claude-plugins.json" "" 
   || { echo 'FAIL: valid Claude update state was rejected' >&2; exit 1; }
 run_claude "$TEST_ROOT/claude-plugins-without-grill.json" "$TEST_ROOT/claude-plugins.json" "" >/dev/null \
   || { echo 'FAIL: valid Claude install transition was rejected' >&2; exit 1; }
+run_claude "$TEST_ROOT/claude-plugins-with-builtin.json" "$TEST_ROOT/claude-plugins-with-builtin.json" "" >/dev/null \
+  || { echo 'FAIL: Claude built-in plugin without installPath blocked installation' >&2; exit 1; }
+rg -F 'plugin update grill@grill --scope user' "$TEST_ROOT/claude-mutations" >/dev/null \
+  || { echo 'FAIL: Claude built-in plugin entry stopped before target mutation' >&2; exit 1; }
+if run_claude "$TEST_ROOT/claude-plugins-without-path.json" "$TEST_ROOT/claude-plugins.json" "" >"$TEST_ROOT/claude-no-path.out" 2>&1; then
+  echo 'FAIL: non-built-in Claude plugin without installPath was accepted' >&2; exit 1
+fi
+[ ! -s "$TEST_ROOT/claude-mutations" ] || { echo 'FAIL: Claude mutated state after plugin without installPath' >&2; exit 1; }
 run_claude "$TEST_ROOT/claude-plugins-project-grill.json" "$TEST_ROOT/claude-plugins.json" "" >/dev/null \
   || { echo 'FAIL: project-scope Claude entry blocked user-scope install' >&2; exit 1; }
 rg -F 'plugin install grill@grill --scope user' "$TEST_ROOT/claude-mutations" >/dev/null \
@@ -258,4 +271,4 @@ if rg -F 'plugin marketplace remove' "$TEST_ROOT/codex-mutations" >/dev/null; th
   echo 'FAIL: Codex marketplace behind a symlinked CODEX_HOME was treated as a local registration' >&2; exit 1
 fi
 
-echo 'Install contract self-test: passed (single-value initial JSON/schema fail-closed with zero mutations, mixed Codex local/remote entries, Claude user scope, CLI nonzero, post-state identity/version/source/scope mismatch, symlinked config dir)'
+echo 'Install contract self-test: passed (single-value initial JSON/schema fail-closed with zero mutations, mixed Codex local/remote entries, Claude built-in plugins, Claude user scope, CLI nonzero, post-state identity/version/source/scope mismatch, symlinked config dir)'
