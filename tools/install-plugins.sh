@@ -64,11 +64,14 @@ validate_claude_marketplaces() {
   ' >/dev/null
 }
 
+# Claude Code の組み込み plugin（id が *@builtin）は installPath を持たない。
+# それ以外の plugin は installPath を string で持つ。導入対象の installPath は導入後の照合で期待値と比べる。
 validate_claude_plugins() {
   printf '%s' "$1" | jq -se '
     length == 1 and (.[0] | type == "array" and
     all(.[]; type == "object" and (.id | type == "string") and (.scope | type == "string")
-      and (.version | type == "string") and (.enabled | type == "boolean") and (.installPath | type == "string")))
+      and (.version | type == "string") and (.enabled | type == "boolean")
+      and ((.installPath | type == "string") or ((.id | endswith("@builtin")) and .installPath == null))))
   ' >/dev/null
 }
 
