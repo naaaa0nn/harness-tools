@@ -85,7 +85,16 @@ jq '.installed += [{pluginId:"broken@unknown",version:"1.0.0",installed:true,ena
 cat > "$BIN/claude" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2 $3" in
-  'plugin marketplace list') cat "$STUB_MARKETPLACES" ;;
+  'plugin marketplace list')
+    if [ -n "${STUB_MARKETPLACES_AFTER:-}" ] && [ "$(cat "$STUB_MARKETPLACE_CALLS")" -gt 0 ]; then
+      cat "$STUB_MARKETPLACES_AFTER"
+    else
+      cat "$STUB_MARKETPLACES"
+    fi
+    if [ -n "${STUB_MARKETPLACE_CALLS:-}" ]; then
+      printf '%s\n' "$(( $(cat "$STUB_MARKETPLACE_CALLS") + 1 ))" > "$STUB_MARKETPLACE_CALLS"
+    fi
+    ;;
   'plugin marketplace update') printf '%s\n' "$*" >> "$STUB_MUTATIONS"; exit 0 ;;
   'plugin list --json')
     calls=$(cat "$STUB_LIST_CALLS" 2>/dev/null || printf '0')
@@ -107,7 +116,16 @@ chmod +x "$BIN/claude"
 cat > "$BIN/codex" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2 $3" in
-  'plugin marketplace list') cat "$STUB_CODEX_MARKETPLACES" ;;
+  'plugin marketplace list')
+    if [ -n "${STUB_CODEX_MARKETPLACES_AFTER:-}" ] && [ "$(cat "$STUB_CODEX_MARKETPLACE_CALLS")" -gt 0 ]; then
+      cat "$STUB_CODEX_MARKETPLACES_AFTER"
+    else
+      cat "$STUB_CODEX_MARKETPLACES"
+    fi
+    if [ -n "${STUB_CODEX_MARKETPLACE_CALLS:-}" ]; then
+      printf '%s\n' "$(( $(cat "$STUB_CODEX_MARKETPLACE_CALLS") + 1 ))" > "$STUB_CODEX_MARKETPLACE_CALLS"
+    fi
+    ;;
   'plugin marketplace upgrade') printf '%s\n' "$*" >> "$STUB_MUTATIONS"; exit 0 ;;
   'plugin list --json') cat "$STUB_CODEX_PLUGINS" ;;
   'plugin add '*)
@@ -123,17 +141,23 @@ chmod +x "$BIN/codex"
 
 run_claude() {
   printf '0\n' > "$TEST_ROOT/claude-list-calls"
+  printf '0\n' > "$TEST_ROOT/claude-marketplace-calls"
   : > "$TEST_ROOT/claude-mutations"
   env PATH="$BIN:/usr/bin:/bin" CLAUDE_CONFIG_DIR="$CLAUDE_TEST_CONFIG" \
-    STUB_MARKETPLACES="$TEST_ROOT/claude-marketplaces.json" STUB_PLUGINS_BEFORE="$1" STUB_PLUGINS_AFTER="$2" \
+    STUB_MARKETPLACES="${CLAUDE_MARKETPLACES_BEFORE:-$TEST_ROOT/claude-marketplaces.json}" \
+    STUB_MARKETPLACES_AFTER="$TEST_ROOT/claude-marketplaces.json" STUB_MARKETPLACE_CALLS="$TEST_ROOT/claude-marketplace-calls" \
+    STUB_PLUGINS_BEFORE="$1" STUB_PLUGINS_AFTER="$2" \
     STUB_LIST_CALLS="$TEST_ROOT/claude-list-calls" STUB_MUTATIONS="$TEST_ROOT/claude-mutations" STUB_FAIL_ID="${3:-}" \
     bash "$TOOLS/install-plugins.sh" --runtime claude --owner test-owner
 }
 
 run_codex() {
   : > "$TEST_ROOT/codex-mutations"
+  printf '0\n' > "$TEST_ROOT/codex-marketplace-calls"
   env PATH="$BIN:/usr/bin:/bin" CODEX_HOME="$CODEX_TEST_CONFIG" \
-    STUB_CODEX_MARKETPLACES="$TEST_ROOT/codex-marketplaces.json" STUB_CODEX_PLUGINS="$1" \
+    STUB_CODEX_MARKETPLACES="${CODEX_MARKETPLACES_BEFORE:-$TEST_ROOT/codex-marketplaces.json}" \
+    STUB_CODEX_MARKETPLACES_AFTER="$TEST_ROOT/codex-marketplaces.json" STUB_CODEX_MARKETPLACE_CALLS="$TEST_ROOT/codex-marketplace-calls" \
+    STUB_CODEX_PLUGINS="$1" \
     STUB_MUTATIONS="$TEST_ROOT/codex-mutations" STUB_CODEX_FAIL_ID="${2:-}" bash "$TOOLS/install-plugins.sh" --runtime codex --owner test-owner
 }
 
@@ -162,6 +186,22 @@ if run_claude "$TEST_ROOT/claude-plugins-without-grill.json" "$TEST_ROOT/claude-
 fi
 rg -F 'install失敗' "$TEST_ROOT/claude-failure.out" >/dev/null \
   || { echo 'FAIL: Claude nonzero diagnosis was not preserved' >&2; exit 1; }
+
+# 別の owner で登録済みの marketplace は置き換える。外すと plugin も外れるので、update ではなく install する。
+jq 'map(if .name == "grill" then .repo = "old-owner/grill-plugins" else . end)' \
+  "$TEST_ROOT/claude-marketplaces.json" > "$TEST_ROOT/claude-marketplaces-old-owner.json"
+CLAUDE_MARKETPLACES_BEFORE="$TEST_ROOT/claude-marketplaces-old-owner.json" \
+  run_claude "$TEST_ROOT/claude-plugins.json" "$TEST_ROOT/claude-plugins.json" "" >/dev/null \
+  || { echo 'FAIL: Claude marketplace registered under another owner was not replaced' >&2; exit 1; }
+for expected in 'plugin marketplace remove grill' 'plugin marketplace add test-owner/grill-plugins --scope user' 'plugin install grill@grill --scope user'; do
+  rg -F "$expected" "$TEST_ROOT/claude-mutations" >/dev/null \
+    || { echo "FAIL: Claude owner replacement did not run: $expected" >&2; exit 1; }
+done
+if rg -F 'plugin update grill@grill' "$TEST_ROOT/claude-mutations" >/dev/null; then
+  echo 'FAIL: Claude updated a plugin whose marketplace was removed' >&2; exit 1
+fi
+rg -F 'plugin update write-doc@write-doc --scope user' "$TEST_ROOT/claude-mutations" >/dev/null \
+  || { echo 'FAIL: Claude owner replacement changed untouched marketplaces' >&2; exit 1; }
 
 jq 'map(if .id == "grill@grill" then .version = "9.9.9" else . end)' "$TEST_ROOT/claude-plugins.json" > "$TEST_ROOT/claude-version-tampered.json"
 if run_claude "$TEST_ROOT/claude-plugins.json" "$TEST_ROOT/claude-version-tampered.json" "" >"$TEST_ROOT/claude-version.out" 2>&1; then
@@ -226,6 +266,16 @@ fi
 rg -F 'install失敗' "$TEST_ROOT/codex-failure.out" >/dev/null \
   || { echo 'FAIL: Codex nonzero diagnosis was not preserved' >&2; exit 1; }
 
+# 別の owner で登録済みの marketplace は、今の owner の登録へ置き換えて plugin を入れ直す。
+jq '.marketplaces |= map(if .name == "grill" then .marketplaceSource.source = "https://github.com/old-owner/grill-plugins.git" else . end)' \
+  "$TEST_ROOT/codex-marketplaces.json" > "$TEST_ROOT/codex-marketplaces-old-owner.json"
+CODEX_MARKETPLACES_BEFORE="$TEST_ROOT/codex-marketplaces-old-owner.json" run_codex "$TEST_ROOT/codex-plugins.json" "" >/dev/null \
+  || { echo 'FAIL: Codex marketplace registered under another owner was not replaced' >&2; exit 1; }
+for expected in 'plugin marketplace remove grill' 'plugin marketplace add test-owner/grill-plugins --ref main' 'plugin add grill@grill'; do
+  rg -F "$expected" "$TEST_ROOT/codex-mutations" >/dev/null \
+    || { echo "FAIL: Codex owner replacement did not run: $expected" >&2; exit 1; }
+done
+
 jq '.installed |= map(if .pluginId == "grill@grill" then .marketplaceSource.source = "https://github.com/wrong/source.git" else . end)' "$TEST_ROOT/codex-plugins.json" > "$TEST_ROOT/codex-source-tampered.json"
 if run_codex "$TEST_ROOT/codex-source-tampered.json" "" >"$TEST_ROOT/codex-source.out" 2>&1; then
   echo 'FAIL: Codex post-install source mismatch was accepted' >&2
@@ -272,4 +322,4 @@ if rg -F 'plugin marketplace remove' "$TEST_ROOT/codex-mutations" >/dev/null; th
   echo 'FAIL: Codex marketplace behind a symlinked CODEX_HOME was treated as a local registration' >&2; exit 1
 fi
 
-echo 'Install contract self-test: passed (single-value initial JSON/schema fail-closed with zero mutations, mixed Codex local/remote entries, Claude built-in plugins, Claude user scope, CLI nonzero, post-state identity/version/source/scope mismatch, symlinked config dir)'
+echo 'Install contract self-test: passed (single-value initial JSON/schema fail-closed with zero mutations, mixed Codex local/remote entries, Claude built-in plugins, Claude user scope, CLI nonzero, post-state identity/version/source/scope mismatch, symlinked config dir, marketplace registered under another owner)'

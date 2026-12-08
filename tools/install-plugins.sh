@@ -11,7 +11,7 @@
 set -uo pipefail
 
 RUNTIME=both
-OWNER=nakamori-naoya
+OWNER=naaaa0nn
 while [ $# -gt 0 ]; do
   case "$1" in
     --runtime) [ "$#" -ge 2 ] || { echo "[error] --runtime に値が無い" >&2; exit 2; }; RUNTIME="$2"; shift 2 ;;
@@ -116,6 +116,8 @@ install_claude() {
   fi
   while IFS='|' read -r name repo plugins; do
     [ -n "$name" ] || continue
+    # marketplace を外すと、その plugin も外れる。置き換えた marketplace の plugin は update ではなく install する。
+    replaced=0
     if printf '%s' "$registered" | jq -e --arg name "$name" 'any(.[]; .name == $name)' >/dev/null; then
       if printf '%s' "$registered" | jq -e --arg name "$name" --arg repo "${OWNER}/${repo}" \
         'any(.[]; .name == $name and .source == "github" and .repo == $repo)' >/dev/null; then
@@ -123,11 +125,12 @@ install_claude() {
           echo "[error] marketplace update 失敗: $name" >&2; fail=1; continue
         fi
       else
-        # ローカル path など GitHub 以外の登録は置き換える
+        # ローカル path や別の owner の登録は置き換える
         if ! claude plugin marketplace remove "$name" >/dev/null 2>&1 \
           || ! claude plugin marketplace add "${OWNER}/${repo}" --scope user >/dev/null 2>&1; then
           echo "[error] marketplace置換失敗: $name" >&2; fail=1; continue
         fi
+        replaced=1
       fi
     else
       if ! claude plugin marketplace add "${OWNER}/${repo}" --scope user >/dev/null 2>&1; then
@@ -135,7 +138,8 @@ install_claude() {
       fi
     fi
     for p in $plugins; do
-      if printf '%s' "$installed_before" | jq -e --arg id "${p}@${name}" 'any(.[]; .id == $id and .scope == "user")' >/dev/null; then
+      if [ "$replaced" -eq 0 ] \
+        && printf '%s' "$installed_before" | jq -e --arg id "${p}@${name}" 'any(.[]; .id == $id and .scope == "user")' >/dev/null; then
         if ! out=$(claude plugin update "${p}@${name}" --scope user 2>&1); then
           echo "[error] ${p}@${name} update失敗: $out" >&2; fail=1
         fi
@@ -198,7 +202,7 @@ install_codex() {
         echo "[error] marketplace add 失敗: $name" >&2; fail=1; continue
       fi
     else
-        # ローカル path 登録は GitHub 登録へ置き換える
+        # ローカル path や別の owner の登録は、今の owner の GitHub 登録へ置き換える
       if ! codex plugin marketplace remove "$name" >/dev/null 2>&1 \
         || ! codex plugin marketplace add "${OWNER}/${repo}" --ref main >/dev/null 2>&1; then
         echo "[error] marketplace置換失敗: $name" >&2; fail=1; continue
