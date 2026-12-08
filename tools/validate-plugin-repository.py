@@ -21,9 +21,30 @@ workspace の plugin-package-contract.md が定める一つの形に、repositor
 失敗時の診断: 違反した宣言かパスと、期待した値
 正例: self-test の fixture（公開入口 2 つ、内部 skill 1 つ、共有コードのディレクトリ）
 反例: self-test の負例（skills が文字列、name の不一致、宣言の無いディレクトリ、置き場の違う SKILL.md など）
-意味評価として残す範囲: 責務の分け方、内部 skill が本当に二つの入口で共有される判断か、文章が示す依存
+意味評価として残す範囲: 責務の分け方、内部 skill が本当に二つの入口で共有される判断か
 
-使い方: validate-plugin-repository.py <repository の絶対パス>
+plugin の独立（--workspace を渡したときだけ。CI は workspace を持たないので行わない）:
+基準資料: workspace の直下の各 repository の .claude-plugin/marketplace.json と、その package の
+  .claude-plugin/plugin.json（package の名前、skills、metadata.harness.internalPlugins）
+入力: 検査する 1 repository と、workspace の絶対パス
+合格述語:
+  6. 検査する repository の各 package の skills/*/ と internal/*/ の SKILL.md と references/ の下の
+     ファイルに、ほかの plugin の名前が現れない。ほかの plugin の名前とは、workspace の repository の
+     ディレクトリ名、marketplace の name、package の名前、公開入口の名前、内部 skill の名前のうち、
+     次のどれでもないものである。
+     - 検査する package 自身の名前、公開入口の名前、内部 skill の名前
+     - 検査する repository の marketplace の name と、同じ marketplace の name を持つ workspace の
+       repository（検査する repository の元の checkout）のディレクトリ名と名前のすべて
+     - 一般の道具の名前と一般の語（GENERIC_NAMES。Alloy、Quint、Go、digest など。大文字小文字を区別しない）
+     名前が「現れる」とは、前後が英数字、_、- でない位置に、大文字小文字を区別して名前の文字列があることである。
+     `plugin:skill` の形、パスの一部、コードの中も、日本語に接した位置も現れたものとする。
+失敗時の診断: 違反のファイルの絶対パス、行番号、現れた名前、その名前を持つ repository
+正例: self-test の fixture（自分の名前、一般の道具の名前、名前を含む長い語、元の checkout の旧い名前）
+反例: self-test の負例（ほかの公開入口、plugin:skill の形、ほかの repository のディレクトリ名、
+  ほかの内部 skill、references の中の名前、同じ repository のほかの package の名前）
+意味評価として残す範囲: 名前を書かずに、ほかの plugin の作りに頼る文章（工程や出力の形を前提にした依存）
+
+使い方: validate-plugin-repository.py [--workspace <workspace の絶対パス>] <repository の絶対パス>
        validate-plugin-repository.py --self-test
 違反があれば理由を出力して終了コード 1。
 """
@@ -32,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +62,9 @@ from pathlib import Path
 from typing import Callable
 
 RUNTIMES = ("codex", "claude")
+# 一般の道具の名前と一般の語。plugin の名前と同じ綴りでも、ほかの plugin の名前としては扱わない。
+# digest は collect-and-digest の公開入口と同じ綴りだが、ハッシュの digest として一般に書かれる。
+GENERIC_NAMES = frozenset({"alloy", "quint", "tla", "go", "git", "github", "python", "bash", "postgresql", "react", "digest"})
 
 
 class ContractError(ValueError):
@@ -207,7 +232,7 @@ def validate_package(repository: Path, identity: tuple[str, str, str], marketpla
             fail(f".claude-plugin / .codex-plugin は package 直下と hook の部品の直下にだけ置く: {path}")
 
 
-def validate_repository(repository: Path) -> None:
+def validate_repository(repository: Path, workspace: Path | None = None) -> None:
     if not repository.is_absolute() or not repository.is_dir():
         fail(f"repository は実在する絶対パスで渡す: {repository}")
     codex_name, codex = catalog(repository, "codex")
@@ -217,6 +242,88 @@ def validate_repository(repository: Path) -> None:
     for identity in codex:
         validate_package(repository, identity, codex_name)
     print(f"Root contract: passed ({repository}, packages={len(codex)})")
+    if workspace is not None:
+        validate_independence(repository, workspace)
+
+
+# ---- plugin の独立 ----------------------------------------------------------------------------
+
+def package_names(package: Path) -> set[str]:
+    """package の名前、公開入口の名前、内部 skill の名前。Claude の manifest から読む。"""
+    manifest = load_object(package / ".claude-plugin/plugin.json", f"{package.name} claude manifest")
+    names = {manifest.get("name")}
+    skills = manifest.get("skills")
+    for value in skills if isinstance(skills, list) else []:
+        if isinstance(value, str) and value.startswith("./skills/"):
+            names.add(value[len("./skills/"):])
+    internal = ((manifest.get("metadata") or {}).get("harness") or {}).get("internalPlugins") or {}
+    names.update(internal if isinstance(internal, dict) else {})
+    return {name for name in names if isinstance(name, str) and name}
+
+
+def repository_packages(repository: Path) -> tuple[str, dict[Path, set[str]]]:
+    marketplace, entries = catalog(repository, "claude")
+    return marketplace, {repository / relative(source, f"{name} source"): package_names(repository / relative(source, f"{name} source"))
+                         for name, _, source in entries}
+
+
+def workspace_names(workspace: Path, own_marketplace: str) -> dict[str, str]:
+    """ほかの repository の名前 → その repository のディレクトリ名。検査する repository の元の checkout は除く。"""
+    owners: dict[str, str] = {}
+    for child in sorted(workspace.iterdir()):
+        if child.is_symlink() or not child.is_dir() or not (child / ".claude-plugin/marketplace.json").is_file():
+            continue
+        marketplace, packages = repository_packages(child)
+        if marketplace == own_marketplace:
+            continue
+        for name in {child.name, marketplace}.union(*packages.values()):
+            owners.setdefault(name, child.name)
+    return owners
+
+
+def checked_files(package: Path) -> list[Path]:
+    files = []
+    for kind in ("skills", "internal"):
+        for entry in sorted(path for path in (package / kind).glob("*") if path.is_dir()):
+            if (entry / "SKILL.md").is_file():
+                files.append(entry / "SKILL.md")
+            files.extend(sorted(path for path in (entry / "references").rglob("*") if path.is_file()))
+    return files
+
+
+def independence_violations(repository: Path, workspace: Path) -> list[str]:
+    if not workspace.is_absolute() or not workspace.is_dir():
+        fail(f"workspace は実在する絶対パスで渡す: {workspace}")
+    marketplace, packages = repository_packages(repository)
+    others = workspace_names(workspace, marketplace)
+    violations = []
+    for package, own in packages.items():
+        owners = dict(others)
+        for sibling, names in packages.items():
+            if sibling != package:
+                for name in names:
+                    owners.setdefault(name, f"{repository.name}（同じ repository の package {sibling.name}）")
+        forbidden = {name: owner for name, owner in owners.items()
+                     if name not in own and name != marketplace and name.lower() not in GENERIC_NAMES}
+        if not forbidden:
+            continue
+        pattern = re.compile(r"(?<![A-Za-z0-9_-])(" + "|".join(map(re.escape, sorted(forbidden, key=len, reverse=True))) + r")(?![A-Za-z0-9_-])")
+        for path in checked_files(package):
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except UnicodeError:
+                continue
+            for number, line in enumerate(lines, 1):
+                for match in pattern.finditer(line):
+                    violations.append(f"{path}:{number}: ほかの plugin の名前 {match.group(1)!r}（{forbidden[match.group(1)]}）")
+    return violations
+
+
+def validate_independence(repository: Path, workspace: Path) -> None:
+    violations = independence_violations(repository, workspace)
+    if violations:
+        fail(f"plugin の独立の違反 {len(violations)} 件（ほかの plugin の名前を SKILL.md と references に書かない）:\n  " + "\n  ".join(violations))
+    print(f"Independence: passed ({repository})")
 
 
 # ---- self-test ------------------------------------------------------------------------------
@@ -267,13 +374,50 @@ def make_sidecar(root: Path, *, create_hooks: bool) -> None:
             write(root / P / f"internal/session-hooks/hooks/{rt}.json", '{"hooks":{}}\n')
 
 
-def expect(label: str, expected: str | None, mutate: Callable[[Path], None]) -> None:
+def write_workspace(workspace: Path) -> None:
+    """ほかの plugin の repository（other-plugins）と、検査する repository の元の checkout（pkg-plugins）。"""
+    other = workspace / "other-plugins"
+    write(other / ".claude-plugin/marketplace.json", json.dumps(
+        {"name": "other", "plugins": [{"name": "other-kit", "version": "1.0.0", "source": "./plugins/other-kit"}]}))
+    write(other / "plugins/other-kit/.claude-plugin/plugin.json", json.dumps(
+        {"name": "other-kit", "version": "1.0.0", "skills": ["./skills/ask-user", "./skills/alloy", "./skills/digest"],
+         "metadata": {"harness": {"marketplace": "other", "internalPlugins": {"hidden-step": "./internal/hidden-step"}}}}))
+    stale = workspace / "pkg-plugins"
+    write(stale / ".claude-plugin/marketplace.json", json.dumps(
+        {"name": "pkg", "plugins": [{"name": "pkg", "version": "0.9.0", "source": "./plugins/pkg"}]}))
+    write(stale / "plugins/pkg/.claude-plugin/plugin.json", json.dumps(
+        {"name": "pkg", "version": "0.9.0", "skills": ["./skills/old-entry"], "metadata": {"harness": {"marketplace": "pkg"}}}))
+
+
+def add_sibling_package(root: Path) -> None:
+    for path in (root / ".claude-plugin/marketplace.json", root / ".agents/plugins/marketplace.json"):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        source = "./plugins/sib" if "claude" in str(path) else {"source": "local", "path": "./plugins/sib"}
+        data["plugins"].append({"name": "sib", "version": "1.0.0", "source": source})
+        path.write_text(json.dumps(data), encoding="utf-8")
+    skill(root / "plugins/sib/skills/sib-entry", "sib-entry")
+    for rt in RUNTIMES:
+        write(root / f"plugins/sib/.{rt}-plugin/plugin.json", json.dumps(
+            {"name": "sib", "version": "1.0.0", "skills": ["./skills/sib-entry"], "metadata": {"harness": {"marketplace": "pkg"}}}))
+
+
+def mention(relative_path: str, text: str) -> Callable[[Path], None]:
+    def mutate(root: Path) -> None:
+        path = root / P / relative_path
+        previous = path.read_text(encoding="utf-8") if path.exists() else ""
+        write(path, previous + text + "\n")
+    return mutate
+
+
+def expect(label: str, expected: str | None, mutate: Callable[[Path], None], *, workspace: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="root-contract-") as temporary:
         root = Path(temporary).resolve() / "repo"
         write_fixture(root)
+        if workspace:
+            write_workspace(Path(temporary).resolve() / "workspace")
         mutate(root)
         try:
-            validate_repository(root)
+            validate_repository(root, Path(temporary).resolve() / "workspace" if workspace else None)
         except ContractError as exc:
             if expected is None or expected not in str(exc):
                 fail(f"「{label}」が期待と違う理由で失敗した: {exc}")
@@ -309,18 +453,31 @@ def self_test() -> None:
     expect("package の中の symlink", "symlink", lambda r: (r / P / "skills/alpha/link").symlink_to(r / P / "lib"))
     expect("hooks のファイルが無い hook の部品", "hooks のファイルが無い", lambda r: make_sidecar(r, create_hooks=False))
     expect("SKILL.md を持つ hook の部品", "SKILL.md を持たない", lambda r: (make_sidecar(r, create_hooks=True), skill(r / P / "internal/session-hooks", "session-hooks")))
+    own = "alpha と beta と shared-judgment と pkg を使う。Alloy、alloy、Quint、Go で確かめ、digest を比べる。ask-users と ask-user-x は別の語。old-entry は元の checkout の名前。"
+    expect("独立の正例", None, mention("skills/alpha/SKILL.md", own), workspace=True)
+    expect("独立の正例（references）", None, mention("skills/alpha/references/guide.md", own), workspace=True)
+    expect("独立の正例（--workspace なしでは見ない）", None, mention("skills/alpha/SKILL.md", "ask-user を呼ぶ"))
+    expect("ほかの公開入口", "'ask-user'", mention("skills/alpha/SKILL.md", "足りなければ ask-user で問う"), workspace=True)
+    expect("plugin:skill の形", "'other-kit'", mention("skills/beta/SKILL.md", "`other-kit:ask-user` を使う"), workspace=True)
+    expect("ほかの repository のディレクトリ名", "'other-plugins'", mention("skills/beta/SKILL.md", "../other-plugins/x を読む"), workspace=True)
+    expect("ほかの内部 skill", "'hidden-step'", mention("internal/shared-judgment/SKILL.md", "hidden-stepの結果"), workspace=True)
+    expect("references の中の名前", "references/guide.md:1", mention("skills/alpha/references/guide.md", "other の template"), workspace=True)
+    expect("同じ repository のほかの package", "'sib-entry'", lambda r: (add_sibling_package(r), mention("skills/alpha/SKILL.md", "sib-entry に渡す")(r)), workspace=True)
     print("Root contract self-test: passed")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--workspace", help="plugin の独立を検査するときの workspace の絶対パス")
     parser.add_argument("repository", nargs="?")
     args = parser.parse_args()
     if (args.repository is None) == (not args.self_test):
         parser.error("repository の絶対パスか --self-test のどちらか一つを渡す")
+    if args.self_test and args.workspace:
+        parser.error("--self-test と --workspace は一緒に渡さない")
     try:
-        self_test() if args.self_test else validate_repository(Path(args.repository))
+        self_test() if args.self_test else validate_repository(Path(args.repository), Path(args.workspace) if args.workspace else None)
     except (OSError, UnicodeError, ContractError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         raise SystemExit(1)

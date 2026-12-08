@@ -65,7 +65,7 @@ for repository in "$@"; do
     rg -Fxq '@AGENTS.md' "$repository/CLAUDE.md" \
       || { echo "plugin CLAUDE.md does not import its AGENTS.md: $repository/CLAUDE.md" >&2; status=1; }
   fi
-  python3 "$TOOLS/validate-plugin-repository.py" "$repository" || status=1
+  python3 "$TOOLS/validate-plugin-repository.py" --workspace "$WORKSPACE" "$repository" || status=1
 done
 
 if [ "$status" -eq 0 ]; then
