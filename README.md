@@ -10,8 +10,8 @@ harness-pluginsv2 の全 plugin repository が共有する保守 tool を、一�
 
 | path | 役割 |
 |---|---|
-| `tools/validate-plugin-repository.py` | package の配置と manifest の検査。`--self-test` で合成 fixture の正例と反例を確かめる |
-| `tools/validate-workspace.sh` | workspace の規約の置き場と、明示した repository への配置の検査。workspace の `scripts/validate.sh` が委譲する |
+| `tools/validate-plugin-repository.py` | package の配置と manifest の検査。`--workspace` を渡すと、SKILL.md と references にほかの plugin の名前が無いこと（plugin の独立）も検査する。`--self-test` で合成 fixture の正例と反例を確かめる |
+| `tools/validate-workspace.sh` | workspace の規約の置き場と、明示した repository への配置と独立の検査。workspace の `scripts/validate.sh` が委譲する |
 | `tools/release.py` | 両 marketplace と両 runtime manifest の version を同時に上げる。記録の file は作らず、変更の要点は commit と PR が持つ |
 | `tools/test-hardening.py` | release.py の回帰検査。`--repository` を渡すと、その repository の CI の action が SHA で固定されているかも見る |
 | `tools/install-plugins.sh` | GitHub の marketplace 経由で全 plugin を Claude Code と Codex へ導入し、導入後の version と source を照合する |
@@ -35,6 +35,8 @@ TOOLS="$ROOT/../harness-tools/tools"
 python3 "$TOOLS/validate-plugin-repository.py" "$ROOT" || status=1
 python3 "$TOOLS/test-hardening.py" --repository "$ROOT" || status=1
 ```
+
+独立の検査は、ほかの plugin の名前を workspace から読むので、各 repository の `scripts/validate.sh` と CI では行わない。workspace の `scripts/validate.sh` が `--workspace` を付けて行う。
 
 ## evals の採点
 
