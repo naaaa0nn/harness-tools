@@ -253,6 +253,19 @@ run_codex "$TEST_ROOT/codex-plugins-with-remote.json" "" >/dev/null \
   || { echo 'FAIL: legal remote Codex entry blocked local plugin installation' >&2; exit 1; }
 rg -F 'plugin add grill@grill' "$TEST_ROOT/codex-mutations" >/dev/null \
   || { echo 'FAIL: mixed local/remote Codex registry stopped before target mutation' >&2; exit 1; }
+# Codex 組み込みの marketplace（openai-curated など）は marketplaceSource を持たない。管理する marketplace だけが持つ。
+jq '.marketplaces += [{name:"openai-curated",root:"/codex/.tmp/plugins"}]' \
+  "$TEST_ROOT/codex-marketplaces.json" > "$TEST_ROOT/codex-marketplaces-with-builtin.json"
+CODEX_MARKETPLACES_BEFORE="$TEST_ROOT/codex-marketplaces-with-builtin.json" run_codex "$TEST_ROOT/codex-plugins.json" "" >/dev/null \
+  || { echo 'FAIL: Codex built-in marketplace without marketplaceSource was rejected' >&2; exit 1; }
+rg -F 'plugin add grill@grill' "$TEST_ROOT/codex-mutations" >/dev/null \
+  || { echo 'FAIL: Codex built-in marketplace stopped before target mutation' >&2; exit 1; }
+jq '.marketplaces |= map(if .name == "grill" then del(.marketplaceSource) else . end)' \
+  "$TEST_ROOT/codex-marketplaces.json" > "$TEST_ROOT/codex-marketplaces-managed-without-source.json"
+if CODEX_MARKETPLACES_BEFORE="$TEST_ROOT/codex-marketplaces-managed-without-source.json" run_codex "$TEST_ROOT/codex-plugins.json" "" >"$TEST_ROOT/codex-managed-source.out" 2>&1; then
+  echo 'FAIL: managed Codex marketplace without marketplaceSource was accepted' >&2; exit 1
+fi
+[ ! -s "$TEST_ROOT/codex-mutations" ] || { echo 'FAIL: Codex mutated state after managed marketplace without marketplaceSource' >&2; exit 1; }
 for bad in "$TEST_ROOT/codex-plugins-remote-without-id.json" "$TEST_ROOT/codex-plugins-unknown-source.json"; do
   if run_codex "$bad" "" >"$TEST_ROOT/codex-source-kind.out" 2>&1; then
     echo 'FAIL: invalid Codex source-specific shape was accepted' >&2; exit 1
@@ -322,4 +335,4 @@ if rg -F 'plugin marketplace remove' "$TEST_ROOT/codex-mutations" >/dev/null; th
   echo 'FAIL: Codex marketplace behind a symlinked CODEX_HOME was treated as a local registration' >&2; exit 1
 fi
 
-echo 'Install contract self-test: passed (single-value initial JSON/schema fail-closed with zero mutations, mixed Codex local/remote entries, Claude built-in plugins, Claude user scope, CLI nonzero, post-state identity/version/source/scope mismatch, symlinked config dir, marketplace registered under another owner)'
+echo 'Install contract self-test: passed (single-value initial JSON/schema fail-closed with zero mutations, mixed Codex local/remote entries, Claude built-in plugins, Codex built-in marketplace without marketplaceSource, Claude user scope, CLI nonzero, post-state identity/version/source/scope mismatch, symlinked config dir, marketplace registered under another owner)'

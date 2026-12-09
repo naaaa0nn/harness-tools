@@ -76,12 +76,18 @@ validate_claude_plugins() {
   ' >/dev/null
 }
 
+# Codex 組み込みの marketplace（openai-curated など）は marketplaceSource を持たない。
+# この script が marketplaceSource を使うのは管理する marketplace（MARKETPLACES の名前）だけなので、それにだけ求める。
 validate_codex_marketplaces() {
-  printf '%s' "$1" | jq -se '
+  local managed
+  managed=$(printf '%s\n' "$MARKETPLACES" | jq -Rn '[inputs | select(length > 0) | split("|")[0]]')
+  printf '%s' "$1" | jq -se --argjson managed "$managed" '
     length == 1 and (.[0] | type == "object" and (.marketplaces | type == "array") and
     all(.marketplaces[]; type == "object" and (.name | type == "string") and (.root | type == "string")
-      and (.marketplaceSource | type == "object") and (.marketplaceSource.sourceType | type == "string")
-      and (.marketplaceSource.source | type == "string")))
+      and (if (.name | IN($managed[])) then
+        (.marketplaceSource | type == "object") and (.marketplaceSource.sourceType | type == "string")
+        and (.marketplaceSource.source | type == "string")
+      else true end)))
   ' >/dev/null
 }
 
